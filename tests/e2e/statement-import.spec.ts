@@ -33,6 +33,8 @@ function rbcCsv(days: (n: number) => string): string {
     row(5, "POS PURCHASE", "CINEPLEX ODEON", "-28.00"),
     row(4, "POS PURCHASE", "BLUE DOOR CAFE", "-9.75"),
     row(2, "CONTACTLESS INTERAC PURCHASE - 1234", "METRO #123", "-61.20"),
+    row(3, "Sales", "", "320.00"),
+    row(1, "Sales", "", "180.00"),
   ].join("\n");
 }
 
@@ -50,9 +52,10 @@ async function chequingPdf(page: Page, days: (n: number) => string): Promise<Buf
   ];
   const html = `<html><body style="font-family: Helvetica; font-size: 11px; margin: 40px">
     <p>Your account statement</p><p>From ${long(days(13))} to ${long(days(0))}</p>
+    <style>td { vertical-align: baseline; padding: 2px 14px 2px 0; white-space: nowrap }</style>
     <table style="width: 100%; border-collapse: collapse">
-      <tr><td style="width:60px">Date</td><td>Description</td><td style="width:90px;text-align:right">Withdrawals ($)</td><td style="width:90px;text-align:right">Deposits ($)</td><td style="width:90px;text-align:right">Balance ($)</td></tr>
-      ${lines.map((l) => `<tr>${l.map((c, i) => `<td style="${i >= 2 ? "text-align:right" : "white-space:nowrap"}">${c}</td>`).join("")}</tr>`).join("")}
+      <tr><td style="width:60px">Date</td><td>Description</td><td style="width:90px;text-align:right">Withdrawals</td><td style="width:90px;text-align:right">Deposits</td><td style="width:90px;text-align:right">Balance</td></tr>
+      ${lines.map((l) => `<tr>${l.map((c, i) => `<td style="${i >= 2 ? "text-align:right" : ""}">${c}</td>`).join("")}</tr>`).join("")}
     </table><p>Closing balance 3,383.14</p></body></html>`;
   const printer = await page.context().newPage();
   await printer.setContent(html);
@@ -94,6 +97,8 @@ test("statement import: sorts purchases into categories, skips what's counted, s
   // CSV: Loblaws, Tims (2.95), Amazon, Esso, Metro x2, Blue Door x2, Shoppers, Cineplex = 10
   // PDF: FreshCo, Pizza Pizza, Uber, Dollarama = 4
   await expect(page.getByTestId("import-found")).toHaveText("14 purchases found");
+  // Every line of the PDF was read: 4 purchases and the pay that has no date of its own.
+  await expect(page.getByText("chequing-statement.pdf").locator("..")).toContainText("5 lines");
   await expect(page.getByTestId("group-g").or(page.locator("section", { hasText: "Groceries" })).first()).toBeVisible();
   const groceries = page.locator("section", { has: page.getByText("Groceries", { exact: true }) }).first();
   await expect(groceries).toContainText("Loblaws");
@@ -119,9 +124,19 @@ test("statement import: sorts purchases into categories, skips what's counted, s
   await picker.getByRole("button", { name: "Groceries" }).click();
   await expect(page.locator("section", { has: page.getByText("Groceries", { exact: true }) }).first()).toContainText("Kims Convenience");
 
+  // Count the sales as income: one line on the Income list for the month (or one per month).
+  const moneyIn = page.getByTestId("group-in");
+  await moneyIn.getByRole("button", { name: /Money in/ }).click();
+  for (const box of await moneyIn.getByRole("checkbox", { name: /^Add Sales/ }).all()) await box.check();
+  await expect(page.getByTestId("import-save")).toContainText("+ $500.00 in");
+  await shot(page, "4b-income");
+
   await page.getByTestId("import-save").click();
   await expect(page.getByTestId("import-done")).toBeVisible();
   await expect(page.getByTestId("import-done")).toContainText("Added 14 purchases");
+  await expect(page.getByTestId("import-done")).toContainText("Counted $500.00 of income");
+  const [{ total }] = await db<{ total: number }[]>`select coalesce(sum(amount_minor), 0)::int as total from income_sources where user_id = ${userId} and recurrence = 'once' and name = 'Sales'`;
+  expect(total).toBe(50000);
   await shot(page, "5-done");
 
   const [{ n }] = await db<{ n: number }[]>`select count(*)::int as n from expenses where user_id = ${userId}`;
@@ -134,4 +149,6 @@ test("statement import: sorts purchases into categories, skips what's counted, s
   await expect(page.getByTestId("import-found")).toBeVisible();
   const [{ n: after }] = await db<{ n: number }[]>`select count(*)::int as n from expenses where user_id = ${userId}`;
   expect(after).toBe(2);
+  const [{ n: incomesLeft }] = await db<{ n: number }[]>`select count(*)::int as n from income_sources where user_id = ${userId}`;
+  expect(incomesLeft).toBe(0);
 });

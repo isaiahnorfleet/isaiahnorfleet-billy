@@ -76,6 +76,9 @@ export default async function BudgetPage({ searchParams }: { searchParams: Promi
   });
   const showTrend = insights.trend.filter((t) => t.total_minor > 0).length >= 2;
 
+  // One-time income (like a month of sales from a statement) only shows in its own month.
+  const incomeLines = s.income.lines.filter((l) => l.recurrence !== "once" || l.dates.length > 0);
+
   const catOptions = categories.map((c) => ({ id: c.id, name: c.name }));
   // One list of everything that went out: logged spending plus bills marked paid (which already
   // count under Bills, so they're shown here but not added to Spending a second time).
@@ -295,11 +298,13 @@ export default async function BudgetPage({ searchParams }: { searchParams: Promi
         >
           <span id="income-title">Income</span>
         </SectionTitle>
-        {incomes.length === 0 ? (
+        {incomes.length > 0 && incomeLines.length === 0 ? (
+          <Card className="p-5 text-center text-muted">No income this month.</Card>
+        ) : incomes.length === 0 ? (
           <Card className="p-5 text-center text-muted">Add your paycheque or any other money that comes in. Billy works out how many paydays land in each month.</Card>
         ) : (
           <ul className="divide-y divide-line rounded-[var(--radius-card)] border border-line bg-panel">
-            {s.income.lines.map((l) => {
+            {incomeLines.map((l) => {
               const src = incomes.find((i) => i.id === l.id)!;
               return (
                 <li key={l.id}>

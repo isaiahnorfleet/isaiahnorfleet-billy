@@ -14,7 +14,7 @@ import { formatDateLabel, startOfMonth } from "@/lib/domain/dates";
 import { formatMoney } from "@/lib/domain/money";
 import { buildMemory } from "@/lib/domain/quick-add";
 import type { ParsedStatement } from "@/lib/domain/statement-parse";
-import { buildReview, flipDirections, groupReview, mergeStatements, type ReviewGroup, type ReviewRow } from "@/lib/domain/statement-review";
+import { buildReview, flipDirections, groupReview, incomeEntries, mergeStatements, type ReviewGroup, type ReviewRow } from "@/lib/domain/statement-review";
 import { readStatementFile, StatementReadError } from "@/lib/statements/read-file";
 
 interface LoadedFile {
@@ -24,13 +24,14 @@ interface LoadedFile {
   flipped: boolean;
 }
 
-type Stage = { kind: "pick" } | { kind: "reading" } | { kind: "review" } | { kind: "done"; ids: string[]; count: number; total: number; month: string };
+type Stage = { kind: "pick" } | { kind: "reading" } | { kind: "review" } | { kind: "done"; ids: string[]; incomeIds: string[]; count: number; total: number; income: number; month: string };
 
 const SKIP_REASON: Record<string, string> = {
   logged: "You already logged these by hand. Same amount within a few days.",
   bill: "These look like bills Billy tracks. Bills already count in your budget, so adding them would count them twice.",
   transfer: "Moving your own money around: card payments, transfers, e-Transfers and cash withdrawals. Tick an e-Transfer if it paid for something, like rent split with a friend.",
-  in: "Pay, refunds and other money coming in. Billy's budget counts income from your Income list.",
+  in: "Pay, sales, refunds and other money coming in. Tick what you want counted as income, like Square sales, and Billy adds it to your Income list, one line per source each month. Leave refunds and money moved from your own accounts unticked.",
+  income: "Already on your Income list, so they're counted.",
   future: "Dated after today. Pending lines can come in next time.",
 };
 
@@ -88,7 +89,7 @@ export function StatementImport({ currency }: { currency: string }) {
   const baseRows = useMemo(() => {
     if (!ctx) return [];
     const txns = mergeStatements(files.map((f) => (f.parsed ? (f.flipped ? flipDirections(f.parsed.txns) : f.parsed.txns) : [])));
-    return buildReview({ txns, categories: ctx.categories, memory: buildMemory(ctx.past), existing: ctx.existing, bills: ctx.bills, today: ctx.today });
+    return buildReview({ txns, categories: ctx.categories, memory: buildMemory(ctx.past), existing: ctx.existing, bills: ctx.bills, incomes: ctx.incomes, today: ctx.today });
   }, [ctx, files]);
 
   const rows = useMemo(
@@ -101,8 +102,11 @@ export function StatementImport({ currency }: { currency: string }) {
     [baseRows, included, categoryOf],
   );
   const groups = useMemo(() => groupReview(rows, ctx?.categories ?? []), [rows, ctx]);
-  const chosen = rows.filter((r) => r.include);
+  // Ticked purchases (and transfers the user chose) are spending; ticked money in is income.
+  const chosen = rows.filter((r) => r.include && r.kind !== "in");
   const chosenTotal = chosen.reduce((n, r) => n + r.amount_minor, 0);
+  const income = incomeEntries(rows);
+  const incomeTotal = income.reduce((n, e) => n + e.amount_minor, 0);
   const spendRows = rows.filter((r) => r.kind === "spend" && !r.match);
   const leftOut = rows.length - spendRows.length;
 
@@ -117,21 +121,24 @@ export function StatementImport({ currency }: { currency: string }) {
   function save() {
     setError(null);
     startSaving(async () => {
-      const res = await importExpensesAction(chosen.map((r) => ({ amount_minor: r.amount_minor, category_id: r.category_id, spent_on: r.date, note: r.merchant || null })));
+      const res = await importExpensesAction(
+        chosen.map((r) => ({ amount_minor: r.amount_minor, category_id: r.category_id, spent_on: r.date, note: r.merchant || null })),
+        income.map((e) => ({ name: e.name, amount_minor: e.amount_minor, date: e.date })),
+      );
       if (!res.ok) {
         setError(res.error);
         return;
       }
-      const latest = chosen.map((r) => r.date).sort().at(-1)!;
-      setStage({ kind: "done", ids: res.ids, count: chosen.length, total: chosenTotal, month: startOfMonth(latest).slice(0, 7) });
+      const latest = [...chosen.map((r) => r.date), ...income.map((e) => e.date)].sort().at(-1)!;
+      setStage({ kind: "done", ids: res.ids, incomeIds: res.incomeIds, count: chosen.length, total: chosenTotal, income: incomeTotal, month: startOfMonth(latest).slice(0, 7) });
       window.scrollTo({ top: 0 });
       router.refresh();
     });
   }
 
-  function undo(ids: string[]) {
+  function undo(ids: string[], incomeIds: string[]) {
     startSaving(async () => {
-      const res = await undoImportAction(ids);
+      const res = await undoImportAction(ids, incomeIds);
       if (!res.ok) {
         setError(res.error);
         return;
@@ -228,7 +235,9 @@ export function StatementImport({ currency }: { currency: string }) {
             <div className="min-w-0 flex-1">
               <h2 className="font-display text-[1.75rem] leading-[1.05] font-extrabold sm:text-4xl">All caught up.</h2>
               <p className="mt-2 text-[15px] font-medium">
-                Added {stage.count} {stage.count === 1 ? "purchase" : "purchases"} worth {money(stage.total)}. Your budget and charts are up to date.
+                {stage.count > 0 && `Added ${stage.count} ${stage.count === 1 ? "purchase" : "purchases"} worth ${money(stage.total)}. `}
+                {stage.income > 0 && `Counted ${money(stage.income)} of income. `}
+                Your budget and charts are up to date.
               </p>
             </div>
             <div className="-mr-2 shrink-0 [--billy-ink:#1b2612]">
@@ -240,7 +249,7 @@ export function StatementImport({ currency }: { currency: string }) {
           <Link href={`/budget?month=${stage.month}`} className="inline-flex h-11 items-center rounded-[var(--radius-control)] bg-lime px-4 font-semibold text-ink hover:bg-lime-press">
             See your budget
           </Link>
-          <Button variant="secondary" onClick={() => undo(stage.ids)} disabled={saving}>
+          <Button variant="secondary" onClick={() => undo(stage.ids, stage.incomeIds)} disabled={saving}>
             <RotateCcw size={16} aria-hidden /> Undo this import
           </Button>
           <Button variant="ghost" onClick={() => setStage({ kind: "pick" })}>
@@ -327,9 +336,9 @@ export function StatementImport({ currency }: { currency: string }) {
               {error}
             </p>
           )}
-          <Button className="w-full" size="lg" onClick={save} disabled={saving || chosen.length === 0} data-testid="import-save">
+          <Button className="w-full" size="lg" onClick={save} disabled={saving || chosen.length + income.length === 0} data-testid="import-save">
             <Check size={18} aria-hidden />
-            {saving ? "Adding…" : chosen.length === 0 ? "Nothing ticked" : `Add ${chosen.length} to Billy · ${money(chosenTotal)}`}
+            {saving ? "Adding…" : saveLabel(chosen.length, chosenTotal, incomeTotal, money)}
           </Button>
         </div>
       </div>
@@ -337,6 +346,13 @@ export function StatementImport({ currency }: { currency: string }) {
       <CategoryPicker currency={currency} row={picking} rows={rows} categories={ctx?.categories ?? []} onClose={() => setPicking(null)} onPick={setCategory} />
     </div>
   );
+}
+
+function saveLabel(count: number, spend: number, income: number, money: (m: number) => string): string {
+  if (count === 0 && income === 0) return "Nothing ticked";
+  if (income === 0) return `Add ${count} to Billy · ${money(spend)}`;
+  if (count === 0) return `Add ${money(income)} of income`;
+  return `Add ${count} · ${money(spend)} + ${money(income)} in`;
 }
 
 /** A category's picture, guessed from its name (same as the spending charts). */
@@ -395,7 +411,7 @@ function GroupCard({
             {group.rows.map((r) => (
               <li key={r.key} className={`flex items-center gap-3 px-4 py-3 ${r.include ? "" : "opacity-70"}`}>
                 <input type="checkbox" className="h-5 w-5 shrink-0 accent-[var(--color-lime)]" checked={r.include} onChange={(e) => onToggle([r.key], e.target.checked)} aria-label={`Add ${r.merchant} ${formatMoney(r.amount_minor, currency)}`} />
-                <button type="button" onClick={() => onPick(r)} className="min-w-0 flex-1 text-left">
+                <button type="button" onClick={() => (r.kind === "in" ? onToggle([r.key], !r.include) : onPick(r))} className="min-w-0 flex-1 text-left">
                   <span className="block truncate font-semibold">{r.merchant || r.description}</span>
                   <span className="block truncate text-xs text-muted">
                     {fmtDate(r.date)}
@@ -403,7 +419,9 @@ function GroupCard({
                     {r.match?.type === "bill" && ` · matches your ${r.match.name} bill`}
                     {!r.match && r.kind === "spend" && r.category_id && ` · ${names.get(r.category_id) ?? ""}${r.category_source === "remembered" ? " (you usually)" : ""}`}
                     {!r.match && r.kind === "spend" && !r.category_id && " · tap to pick a category"}
-                    {r.kind !== "spend" && !r.match && r.include && ` · ${r.category_id ? names.get(r.category_id) : "tap for a category"}`}
+                    {r.kind === "transfer" && !r.match && r.include && ` · ${r.category_id ? names.get(r.category_id) : "tap for a category"}`}
+                    {r.kind === "in" && !r.match && (r.include ? " · adds to income" : " · tick to count as income")}
+                    {r.match?.type === "income" && ` · matches ${r.match.name} ${fmtDate(r.match.date)}`}
                   </span>
                 </button>
                 <span className="shrink-0 font-bold tabular">{formatMoney(r.amount_minor, currency)}</span>

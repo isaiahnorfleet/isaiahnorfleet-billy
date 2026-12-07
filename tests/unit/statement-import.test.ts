@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildMemory } from "@/lib/domain/quick-add";
 import { parseCsvStatement, parseOfxStatement, parsePdfStatement, parseStatementAmount, parseStatementDate, type PdfLine } from "@/lib/domain/statement-parse";
-import { buildReview, cleanMerchant, groupReview, mergeStatements } from "@/lib/domain/statement-review";
+import { buildReview, cleanMerchant, groupReview, incomeEntries, mergeStatements } from "@/lib/domain/statement-review";
 
 // All statement lines below are made up. Never put a real statement in this public repo.
 
@@ -217,6 +217,37 @@ describe("buildReview", () => {
     });
     expect(rows.filter((r) => r.include)).toHaveLength(1);
     expect(new Set(rows.map((r) => r.key)).size).toBe(2);
+  });
+});
+
+describe("money in as income", () => {
+  const txn = (date: string, description: string, amount_minor: number) => ({ date, description, amount_minor, direction: "in" as const });
+
+  it("flags pay already on the Income list, and groups ticked money in by source and month", () => {
+    const rows = buildReview({
+      txns: [
+        txn("2026-11-14", "PAYROLL DEPOSIT ACME", 150000),
+        txn("2026-11-02", "Sales", 12000),
+        txn("2026-11-03", "Sales", 8050),
+        txn("2026-12-01", "Sales", 5000),
+        txn("2026-11-20", "REFUND AMAZON.CA", 2000),
+      ],
+      categories: cats,
+      memory: buildMemory([]),
+      existing: [],
+      bills: [],
+      incomes: [{ name: "Paycheque", amount_minor: 150000, date: "2026-11-13" }],
+      today,
+    });
+    expect(rows.find((r) => r.description.startsWith("PAYROLL"))!.match).toEqual({ type: "income", name: "Paycheque", date: "2026-11-13" });
+    expect(groupReview(rows, cats).skipped.map((g) => g.id)).toEqual(["income", "in"]);
+    // Nothing is income until ticked.
+    expect(incomeEntries(rows)).toEqual([]);
+    const ticked = rows.map((r) => (r.description === "Sales" ? { ...r, include: true } : r));
+    expect(incomeEntries(ticked)).toEqual([
+      { name: "Sales", amount_minor: 20050, date: "2026-11-03", count: 2 },
+      { name: "Sales", amount_minor: 5000, date: "2026-12-01", count: 1 },
+    ]);
   });
 });
 

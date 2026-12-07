@@ -1,8 +1,8 @@
 import type { Tx } from "@/lib/db/client";
 import type { LocalDate } from "@/lib/domain/dates";
-import { addDays, endOfMonth } from "@/lib/domain/dates";
+import { addDays, addMonthsClamped, endOfMonth, startOfMonth } from "@/lib/domain/dates";
 import { occurrencesBetween, type Recurrence } from "@/lib/domain/recurrence";
-import type { BudgetBillInput } from "@/lib/domain/budget";
+import { incomeDatesInMonth, type BudgetBillInput } from "@/lib/domain/budget";
 import type { MonthCategoryTotal } from "@/lib/domain/spending-insights";
 import type { CategoryInput, ExpenseInput, GoalInput, IncomeInput } from "@/lib/validation";
 
@@ -286,6 +286,8 @@ export async function listPaidBills(tx: Tx, userId: string, from: LocalDate, to:
 export interface ImportContext {
   existing: { amount_minor: number; spent_on: LocalDate; note: string | null }[];
   bills: { name: string; amount_minor: number; date: LocalDate; status: "paid" | "due" }[];
+  /** Pay dates from the Income list around then, so a paycheque already counted isn't added twice. */
+  incomes: { name: string; amount_minor: number; date: LocalDate }[];
   /** Every store the user has logged, newest first, for the store -> category memory. */
   notes: { note: string; category_id: string | null }[];
 }
@@ -319,6 +321,13 @@ export async function importContext(tx: Tx, userId: string, from: LocalDate, to:
       if (!taken.has(`${b.id}:${d}`)) projected.push({ name: b.name, amount_minor: b.amount_minor, date: d, status: "due" });
     }
   }
+  const incomes: ImportContext["incomes"] = [];
+  for (const src of await listIncomeSources(tx, userId)) {
+    if (src.currency !== currency) continue;
+    for (let m = startOfMonth(lo); m <= hi; m = addMonthsClamped(m, 1)) {
+      for (const d of incomeDatesInMonth(src.anchor_date, src.recurrence, m)) if (d >= lo && d <= hi) incomes.push({ name: src.name, amount_minor: src.amount_minor, date: d });
+    }
+  }
   const notes = await tx<ImportContext["notes"]>`
     select note, category_id from expenses
     where user_id = ${userId} and note is not null and created_at >= now() - interval '2 years'
@@ -330,6 +339,7 @@ export async function importContext(tx: Tx, userId: string, from: LocalDate, to:
       ...due.map((p) => ({ ...p, amount_minor: Number(p.amount_minor), status: "due" as const })),
       ...projected,
     ],
+    incomes,
     notes,
   };
 }
@@ -349,6 +359,22 @@ export async function addExpenses(tx: Tx, userId: string, currency: string, rows
     insert into expenses ${tx(values, "user_id", "category_id", "amount_minor", "currency", "spent_on", "note")}
     returning id`;
   return out.map((r) => r.id);
+}
+
+/** Money in from a statement, as one-time income (one per source per month). */
+export async function addOneTimeIncomes(tx: Tx, userId: string, currency: string, rows: { name: string; amount_minor: number; date: LocalDate }[]): Promise<string[]> {
+  if (rows.length === 0) return [];
+  const values = rows.map((r) => ({ user_id: userId, name: r.name, amount_minor: r.amount_minor, currency, recurrence: "once", anchor_date: r.date }));
+  const out = await tx<{ id: string }[]>`
+    insert into income_sources ${tx(values, "user_id", "name", "amount_minor", "currency", "recurrence", "anchor_date")}
+    returning id`;
+  return out.map((r) => r.id);
+}
+
+export async function deleteIncomeSources(tx: Tx, userId: string, ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const res = await tx`delete from income_sources where user_id = ${userId} and id = any(${ids}::uuid[])`;
+  return res.count;
 }
 
 export async function deleteExpenses(tx: Tx, userId: string, ids: string[]): Promise<number> {
