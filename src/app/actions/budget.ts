@@ -6,6 +6,8 @@ import { requireUserForAction } from "@/lib/auth/session";
 import {
   addExpense,
   addExpenses,
+  addOneTimeIncomes,
+  deleteIncomeSources,
   deleteExpenses,
   importContext,
   type ImportContext,
@@ -217,6 +219,7 @@ export interface ImportContextData {
   categories: QuickCategory[];
   existing: ImportContext["existing"];
   bills: ImportContext["bills"];
+  incomes: ImportContext["incomes"];
   past: PastExpense[];
   today: string;
 }
@@ -232,7 +235,7 @@ export async function importContextAction(from: string, to: string): Promise<Act
       ctx: await importContext(tx, user.id, from, to, profile.currency),
     }));
     const past = ctx.notes.map((n) => ({ note: n.note, category_id: n.category_id, amount_minor: 0, minute_of_day: 0 }));
-    return { ok: true, data: { categories, existing: ctx.existing, bills: ctx.bills, past, today } };
+    return { ok: true, data: { categories, existing: ctx.existing, bills: ctx.bills, incomes: ctx.incomes, past, today } };
   } catch (err) {
     console.error("importContext failed", (err as Error).message);
     return failure("Couldn't load your budget to check the statement against.");
@@ -242,34 +245,49 @@ export async function importContextAction(from: string, to: string): Promise<Act
 const MAX_IMPORT_ROWS = 2000;
 
 /**
- * Save the rows the user kept, all or nothing. Notes never keep long digit runs (card or account
- * numbers), and a category that isn't the user's becomes Uncategorized.
+ * Save what the user kept, all or nothing: purchases as spending, and ticked money in as one-time
+ * income. Notes and names never keep long digit runs (card or account numbers), and a category
+ * that isn't the user's becomes Uncategorized.
  */
-export async function importExpensesAction(rows: { amount_minor: number; category_id: string | null; spent_on: string; note: string | null }[]): Promise<ActionResult<{ ids: string[] }>> {
+export async function importExpensesAction(
+  rows: { amount_minor: number; category_id: string | null; spent_on: string; note: string | null }[],
+  income: { name: string; amount_minor: number; date: string }[] = [],
+): Promise<ActionResult<{ ids: string[]; incomeIds: string[] }>> {
   try {
     const { user, profile } = await requireUserForAction();
-    if (!Array.isArray(rows) || rows.length === 0) return failure("Pick at least one line to add.");
-    if (rows.length > MAX_IMPORT_ROWS) return failure(`That's more than ${MAX_IMPORT_ROWS} lines. Import one statement at a time.`);
+    if (!Array.isArray(rows) || !Array.isArray(income) || rows.length + income.length === 0) return failure("Pick at least one line to add.");
+    if (rows.length + income.length > MAX_IMPORT_ROWS) return failure(`That's more than ${MAX_IMPORT_ROWS} lines. Import one statement at a time.`);
     const today = todayIn(profile.time_zone);
+    const okAmount = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 100000000000;
+    const scrub = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\d{5,}/g, "").replace(/\s+/g, " ").trim().slice(0, max) : "");
     const clean: ImportRowInput[] = [];
     for (const r of rows) {
       const amount = Number(r?.amount_minor);
-      if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 100000000000) return failure("One of the amounts doesn't look right.");
+      if (!okAmount(amount)) return failure("One of the amounts doesn't look right.");
       if (!isLocalDate(r.spent_on) || r.spent_on > today) return failure("One of the dates is in the future.");
-      const note = typeof r.note === "string" ? r.note.replace(/\d{5,}/g, "").replace(/\s+/g, " ").trim().slice(0, 200) || null : null;
-      clean.push({ amount_minor: amount, category_id: optionalId(r.category_id), spent_on: r.spent_on, note });
+      clean.push({ amount_minor: amount, category_id: optionalId(r.category_id), spent_on: r.spent_on, note: scrub(r.note, 200) || null });
     }
-    const ids = await withUser(user.id, async (tx) => {
+    const cleanIncome: { name: string; amount_minor: number; date: string }[] = [];
+    for (const r of income) {
+      const amount = Number(r?.amount_minor);
+      if (!okAmount(amount)) return failure("One of the amounts doesn't look right.");
+      if (!isLocalDate(r.date) || r.date > today) return failure("One of the dates is in the future.");
+      cleanIncome.push({ name: scrub(r.name, 80) || "Money in", amount_minor: amount, date: r.date });
+    }
+    const { ids, incomeIds } = await withUser(user.id, async (tx) => {
       const mine = new Set((await listCategories(tx, user.id)).map((c) => c.id));
-      return addExpenses(
-        tx,
-        user.id,
-        profile.currency,
-        clean.map((r) => ({ ...r, category_id: r.category_id && mine.has(r.category_id) ? r.category_id : null })),
-      );
+      return {
+        ids: await addExpenses(
+          tx,
+          user.id,
+          profile.currency,
+          clean.map((r) => ({ ...r, category_id: r.category_id && mine.has(r.category_id) ? r.category_id : null })),
+        ),
+        incomeIds: await addOneTimeIncomes(tx, user.id, profile.currency, cleanIncome),
+      };
     });
     revalidatePath("/", "layout");
-    return { ok: true, ids };
+    return { ok: true, ids, incomeIds };
   } catch (err) {
     console.error("importExpenses failed", (err as Error).message);
     return failure("Couldn't save the import. Nothing was added. Try again.");
@@ -277,11 +295,11 @@ export async function importExpensesAction(rows: { amount_minor: number; categor
 }
 
 /** Take a whole import back out (the Undo on the done screen). */
-export async function undoImportAction(ids: string[]): Promise<ActionResult<{ removed: number }>> {
+export async function undoImportAction(ids: string[], incomeIds: string[] = []): Promise<ActionResult<{ removed: number }>> {
   try {
     const { user } = await requireUserForAction();
-    const valid = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && UUID.test(id)).slice(0, MAX_IMPORT_ROWS) : [];
-    const removed = await withUser(user.id, (tx) => deleteExpenses(tx, user.id, valid));
+    const only = (list: unknown) => (Array.isArray(list) ? list.filter((id): id is string => typeof id === "string" && UUID.test(id)).slice(0, MAX_IMPORT_ROWS) : []);
+    const removed = await withUser(user.id, async (tx) => (await deleteExpenses(tx, user.id, only(ids))) + (await deleteIncomeSources(tx, user.id, only(incomeIds))));
     revalidatePath("/", "layout");
     return { ok: true, removed };
   } catch {

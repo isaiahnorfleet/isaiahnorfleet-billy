@@ -14,6 +14,7 @@ export type RowKind = "spend" | "in" | "transfer";
 export type RowMatch =
   | { type: "logged"; note: string | null; date: LocalDate }
   | { type: "bill"; name: string; date: LocalDate }
+  | { type: "income"; name: string; date: LocalDate }
   | { type: "future" };
 
 export interface ReviewRow {
@@ -38,6 +39,13 @@ export interface ExistingExpense {
   amount_minor: number;
   spent_on: LocalDate;
   note: string | null;
+}
+
+/** A pay date from the user's Income list. */
+export interface KnownIncome {
+  name: string;
+  amount_minor: number;
+  date: LocalDate;
 }
 
 export interface KnownBill {
@@ -149,11 +157,13 @@ export function buildReview(input: {
   memory: Memory;
   existing: ExistingExpense[];
   bills: KnownBill[];
+  incomes?: KnownIncome[];
   today: LocalDate;
 }): ReviewRow[] {
   const sorted = [...input.txns].sort((a, b) => compareDates(a.date, b.date) || a.description.localeCompare(b.description) || a.amount_minor - b.amount_minor);
   const usedExisting = new Set<number>();
   const usedBill = new Set<number>();
+  const usedIncome = new Set<number>();
   const seen = new Map<string, number>();
   const rows: ReviewRow[] = [];
 
@@ -189,6 +199,28 @@ export function buildReview(input: {
       if (best >= 0) {
         usedBill.add(best);
         match = { type: "bill", name: input.bills[best].name, date: input.bills[best].date };
+      }
+    }
+
+    if (!match && kind === "in") {
+      // Already in the Income list: a pay date within 3 days for the same amount, or named.
+      let best = -1;
+      let bestScore = Infinity;
+      (input.incomes ?? []).forEach((inc, i) => {
+        if (usedIncome.has(i)) return;
+        const gap = Math.abs(diffDays(t.date, inc.date));
+        const named = mentionsBill(t.description, inc.name);
+        const ok = (inc.amount_minor === t.amount_minor && gap <= 3) || (named && gap <= 5);
+        if (!ok) return;
+        const score = gap + (named ? 0 : 2);
+        if (score < bestScore) {
+          best = i;
+          bestScore = score;
+        }
+      });
+      if (best >= 0) {
+        usedIncome.add(best);
+        match = { type: "income", name: input.incomes![best].name, date: input.incomes![best].date };
       }
     }
 
@@ -269,7 +301,7 @@ export interface ReviewGroup {
  */
 export function groupReview(rows: ReviewRow[], categories: QuickCategory[]): { spend: ReviewGroup[]; skipped: ReviewGroup[] } {
   const byCat = new Map<string, ReviewRow[]>();
-  const skipped: Record<"logged" | "bill" | "transfer" | "in" | "future", ReviewRow[]> = { logged: [], bill: [], transfer: [], in: [], future: [] };
+  const skipped: Record<"logged" | "bill" | "income" | "transfer" | "in" | "future", ReviewRow[]> = { logged: [], bill: [], income: [], transfer: [], in: [], future: [] };
   for (const r of rows) {
     if (r.match) skipped[r.match.type].push(r);
     else if (r.kind === "in") skipped.in.push(r);
@@ -287,6 +319,7 @@ export function groupReview(rows: ReviewRow[], categories: QuickCategory[]): { s
   const titles = {
     logged: "Already in Billy",
     bill: "Bill payments",
+    income: "Already in your income",
     transfer: "Transfers & payments",
     in: "Money in",
     future: "Not happened yet",
@@ -295,4 +328,33 @@ export function groupReview(rows: ReviewRow[], categories: QuickCategory[]): { s
     .filter((k) => skipped[k].length > 0)
     .map((k) => ({ id: k, title: titles[k], rows: skipped[k], total_minor: total(skipped[k]) }));
   return { spend, skipped: skippedGroups };
+}
+
+export interface IncomeEntry {
+  /** Shown in the Income list, like "Sales" or "Payroll Deposit". */
+  name: string;
+  amount_minor: number;
+  /** The month's last deposit from this source. Saved as one-time income on that date. */
+  date: LocalDate;
+  count: number;
+}
+
+/**
+ * Money in the user ticked, as income: one entry per source per month (a month of daily Square
+ * sales is one line in the Income list, not thirty).
+ */
+export function incomeEntries(rows: ReviewRow[]): IncomeEntry[] {
+  const groups = new Map<string, IncomeEntry>();
+  for (const r of rows) {
+    if (!r.include || r.kind !== "in" || r.match) continue;
+    const name = (r.merchant || r.description).slice(0, 80).trim() || "Money in";
+    const key = `${normalizeKey(name)}|${r.date.slice(0, 7)}`;
+    const g = groups.get(key);
+    if (g) {
+      g.amount_minor += r.amount_minor;
+      g.count++;
+      if (r.date > g.date) g.date = r.date;
+    } else groups.set(key, { name, amount_minor: r.amount_minor, date: r.date, count: 1 });
+  }
+  return [...groups.values()].sort((a, b) => compareDates(a.date, b.date) || a.name.localeCompare(b.name));
 }
