@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Clock3, Delete, Keyboard, Plus, Sparkles } from "lucide-react";
 import { deleteExpenseAction, quickAddDataAction, quickLogAction, type QuickAddData } from "@/app/actions/budget";
 import { Dialog } from "@/components/ui/Dialog";
@@ -115,21 +115,26 @@ export function QuickAdd() {
     };
   }, []);
 
+  // The statement import has its own save bar where the + would sit.
+  const hideFab = usePathname().startsWith("/budget/import");
+
   return (
     <>
-      <button
-        ref={fabRef}
-        type="button"
-        onClick={show}
-        onFocus={() => setTucked(false)}
-        aria-label="Log spending"
-        data-testid="quick-add-fab"
-        className={`fixed right-4 bottom-[calc(5.25rem+var(--safe-bottom))] z-30 flex h-14 w-14 items-center justify-center rounded-full bg-lime text-ink shadow-[0_10px_30px_rgba(0,0,0,0.45)] transition-[transform,opacity] duration-200 hover:bg-lime-press active:scale-95 lg:right-8 lg:bottom-8 ${
-          tucked ? "pointer-events-none translate-y-6 opacity-0" : ""
-        }`}
-      >
-        <Plus size={28} strokeWidth={2.6} aria-hidden />
-      </button>
+      {!hideFab && (
+        <button
+          ref={fabRef}
+          type="button"
+          onClick={show}
+          onFocus={() => setTucked(false)}
+          aria-label="Log spending"
+          data-testid="quick-add-fab"
+          className={`fixed right-4 bottom-[calc(5.25rem+var(--safe-bottom))] z-30 flex h-14 w-14 items-center justify-center rounded-full bg-lime text-ink shadow-[0_10px_30px_rgba(0,0,0,0.45)] transition-[transform,opacity] duration-200 hover:bg-lime-press active:scale-95 lg:right-8 lg:bottom-8 ${
+            tucked ? "pointer-events-none translate-y-6 opacity-0" : ""
+          }`}
+        >
+          <Plus size={28} strokeWidth={2.6} aria-hidden />
+        </button>
+      )}
       <Dialog open={open} onClose={() => setOpen(false)} title="Log spending">
         {open && <QuickAddSheet data={data} loadError={loadError} onRetry={load} onDone={() => { setOpen(false); load(); }} />}
       </Dialog>

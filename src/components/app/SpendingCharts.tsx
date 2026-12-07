@@ -45,7 +45,7 @@ const ICON_RULES: [RegExp, LucideIcon][] = [
   [/hydro|electric|utilit/i, Zap],
 ];
 
-function iconFor(name: string): LucideIcon {
+export function iconFor(name: string): LucideIcon {
   if (name === "No category" || name === "Other") return Receipt;
   return ICON_RULES.find(([re]) => re.test(name))?.[1] ?? Receipt;
 }

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ChevronLeft, ChevronRight, Pencil, Plus, Receipt } from "lucide-react";
+import { ChevronLeft, ChevronRight, Pencil, Plus, Receipt, Upload } from "lucide-react";
 import { BillyBanner } from "@/components/billy/BillyBanner";
 import { AutoLimitsToggle, CategoryButton, ExpenseItem, GoalButton, IncomeButton, StarterCategoriesButton } from "@/components/app/BudgetForms";
 import { GoalProjectionCard } from "@/components/app/GoalProjectionCard";
@@ -349,11 +349,17 @@ export default async function BudgetPage({ searchParams }: { searchParams: Promi
 
       {/* Spending log */}
       <section aria-labelledby="spend-title">
-        <SectionTitle>
+        <SectionTitle
+          action={
+            <Link href="/budget/import" className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-line px-3 text-sm font-semibold hover:bg-ivory/5" data-testid="import-link">
+              <Upload size={15} aria-hidden /> Import statement
+            </Link>
+          }
+        >
           <span id="spend-title">Spending in {formatDateLabel(month, { month: "long" })}</span>
         </SectionTitle>
         {expenses.length === 0 && paidBills.length === 0 ? (
-          <Card className="p-5 text-center text-muted">{s.timing === "future" ? "Nothing yet. This month hasn't started." : "Nothing logged yet. Tap the + button when you buy something."}</Card>
+          <Card className="p-5 text-center text-muted">{s.timing === "future" ? "Nothing yet. This month hasn't started." : "Nothing logged yet. Tap the + button when you buy something, or import a bank statement to catch up."}</Card>
         ) : (
           <ul className="divide-y divide-line overflow-hidden rounded-[var(--radius-card)] border border-line bg-panel">
             {log.map((item) =>

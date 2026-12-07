@@ -1,6 +1,6 @@
 import type { Tx } from "@/lib/db/client";
 import type { LocalDate } from "@/lib/domain/dates";
-import { endOfMonth } from "@/lib/domain/dates";
+import { addDays, endOfMonth } from "@/lib/domain/dates";
 import { occurrencesBetween, type Recurrence } from "@/lib/domain/recurrence";
 import type { BudgetBillInput } from "@/lib/domain/budget";
 import type { MonthCategoryTotal } from "@/lib/domain/spending-insights";
@@ -277,4 +277,82 @@ export async function listPaidBills(tx: Tx, userId: string, from: LocalDate, to:
     from payments p join bills b on b.id = p.bill_id
     where p.user_id = ${userId} and p.voided_at is null and p.paid_on between ${from} and ${to}
     order by p.paid_on desc, p.created_at desc`;
+}
+
+// ---------------------------------------------------------------------------
+// Statement import: what Billy checks a statement against, and the bulk insert
+// ---------------------------------------------------------------------------
+
+export interface ImportContext {
+  existing: { amount_minor: number; spent_on: LocalDate; note: string | null }[];
+  bills: { name: string; amount_minor: number; date: LocalDate; status: "paid" | "due" }[];
+  /** Every store the user has logged, newest first, for the store -> category memory. */
+  notes: { note: string; category_id: string | null }[];
+}
+
+/**
+ * For a statement covering `from`..`to`: spending already logged around then, and bills paid or
+ * due around then (stored cycles plus ones projected from each bill's schedule).
+ */
+export async function importContext(tx: Tx, userId: string, from: LocalDate, to: LocalDate, currency: string): Promise<ImportContext> {
+  const lo = addDays(from, -14);
+  const hi = addDays(to, 14);
+  const existing = await tx<ImportContext["existing"]>`
+    select amount_minor, spent_on, note from expenses
+    where user_id = ${userId} and currency = ${currency} and spent_on between ${addDays(from, -3)} and ${addDays(to, 3)}`;
+  const paid = await tx<{ name: string; amount_minor: number; date: LocalDate }[]>`
+    select b.name, p.amount_minor, p.paid_on as date
+    from payments p join bills b on b.id = p.bill_id
+    where p.user_id = ${userId} and p.voided_at is null and p.paid_on between ${lo} and ${hi}`;
+  const due = await tx<{ name: string; amount_minor: number; date: LocalDate }[]>`
+    select b.name, o.amount_minor, o.due_date as date
+    from bill_occurrences o join bills b on b.id = o.bill_id
+    where o.user_id = ${userId} and o.status <> 'paid' and o.status <> 'skipped' and o.due_date between ${lo} and ${hi}`;
+  const stored = await tx<{ bill_id: string; scheduled_date: LocalDate }[]>`
+    select bill_id, scheduled_date from bill_occurrences where user_id = ${userId} and scheduled_date between ${lo} and ${hi}`;
+  const taken = new Set(stored.map((r) => `${r.bill_id}:${r.scheduled_date}`));
+  const active = await tx<{ id: string; name: string; amount_minor: number; recurrence: Recurrence; anchor_date: LocalDate }[]>`
+    select id, name, amount_minor, recurrence, anchor_date from bills where user_id = ${userId} and status = 'active'`;
+  const projected: ImportContext["bills"] = [];
+  for (const b of active) {
+    for (const d of occurrencesBetween(b.anchor_date, b.recurrence, lo, hi, 120)) {
+      if (!taken.has(`${b.id}:${d}`)) projected.push({ name: b.name, amount_minor: b.amount_minor, date: d, status: "due" });
+    }
+  }
+  const notes = await tx<ImportContext["notes"]>`
+    select note, category_id from expenses
+    where user_id = ${userId} and note is not null and created_at >= now() - interval '2 years'
+    order by created_at desc limit 3000`;
+  return {
+    existing: existing.map((e) => ({ ...e, amount_minor: Number(e.amount_minor) })),
+    bills: [
+      ...paid.map((p) => ({ ...p, amount_minor: Number(p.amount_minor), status: "paid" as const })),
+      ...due.map((p) => ({ ...p, amount_minor: Number(p.amount_minor), status: "due" as const })),
+      ...projected,
+    ],
+    notes,
+  };
+}
+
+export interface ImportRowInput {
+  amount_minor: number;
+  category_id: string | null;
+  spent_on: LocalDate;
+  note: string | null;
+}
+
+/** Add many expenses in one statement. The caller's transaction makes it all or nothing. */
+export async function addExpenses(tx: Tx, userId: string, currency: string, rows: ImportRowInput[]): Promise<string[]> {
+  if (rows.length === 0) return [];
+  const values = rows.map((r) => ({ user_id: userId, category_id: r.category_id, amount_minor: r.amount_minor, currency, spent_on: r.spent_on, note: r.note }));
+  const out = await tx<{ id: string }[]>`
+    insert into expenses ${tx(values, "user_id", "category_id", "amount_minor", "currency", "spent_on", "note")}
+    returning id`;
+  return out.map((r) => r.id);
+}
+
+export async function deleteExpenses(tx: Tx, userId: string, ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const res = await tx`delete from expenses where user_id = ${userId} and id = any(${ids}::uuid[])`;
+  return res.count;
 }

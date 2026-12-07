@@ -5,6 +5,11 @@ import { withUser } from "@/lib/db/client";
 import { requireUserForAction } from "@/lib/auth/session";
 import {
   addExpense,
+  addExpenses,
+  deleteExpenses,
+  importContext,
+  type ImportContext,
+  type ImportRowInput,
   addStarterCategories,
   deleteCategory,
   deleteExpense,
@@ -18,7 +23,7 @@ import {
   saveIncomeSource,
   updateExpense,
 } from "@/lib/data/budget";
-import { localMinutesIn, todayIn } from "@/lib/domain/dates";
+import { isLocalDate, localMinutesIn, todayIn } from "@/lib/domain/dates";
 import type { PastExpense, QuickCategory } from "@/lib/domain/quick-add";
 import { categoryInput, expenseInput, fieldErrors, goalInput, incomeInput } from "@/lib/validation";
 import { failure, type ActionResult } from "./result";
@@ -201,5 +206,85 @@ export async function quickLogAction(input: { amount: string; category_id: strin
   } catch (err) {
     console.error("quickLog failed", (err as Error).message);
     return failure("Couldn't log that. Try again.");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Statement import
+// ---------------------------------------------------------------------------
+
+export interface ImportContextData {
+  categories: QuickCategory[];
+  existing: ImportContext["existing"];
+  bills: ImportContext["bills"];
+  past: PastExpense[];
+  today: string;
+}
+
+/** What a statement covering from..to gets checked against. The statement itself never comes here. */
+export async function importContextAction(from: string, to: string): Promise<ActionResult<{ data: ImportContextData }>> {
+  try {
+    const { user, profile } = await requireUserForAction();
+    if (!isLocalDate(from) || !isLocalDate(to) || from > to) return failure("Those dates don't look right.");
+    const today = todayIn(profile.time_zone);
+    const { categories, ctx } = await withUser(user.id, async (tx) => ({
+      categories: (await listCategories(tx, user.id)).map((c) => ({ id: c.id, name: c.name })),
+      ctx: await importContext(tx, user.id, from, to, profile.currency),
+    }));
+    const past = ctx.notes.map((n) => ({ note: n.note, category_id: n.category_id, amount_minor: 0, minute_of_day: 0 }));
+    return { ok: true, data: { categories, existing: ctx.existing, bills: ctx.bills, past, today } };
+  } catch (err) {
+    console.error("importContext failed", (err as Error).message);
+    return failure("Couldn't load your budget to check the statement against.");
+  }
+}
+
+const MAX_IMPORT_ROWS = 2000;
+
+/**
+ * Save the rows the user kept, all or nothing. Notes never keep long digit runs (card or account
+ * numbers), and a category that isn't the user's becomes Uncategorized.
+ */
+export async function importExpensesAction(rows: { amount_minor: number; category_id: string | null; spent_on: string; note: string | null }[]): Promise<ActionResult<{ ids: string[] }>> {
+  try {
+    const { user, profile } = await requireUserForAction();
+    if (!Array.isArray(rows) || rows.length === 0) return failure("Pick at least one line to add.");
+    if (rows.length > MAX_IMPORT_ROWS) return failure(`That's more than ${MAX_IMPORT_ROWS} lines. Import one statement at a time.`);
+    const today = todayIn(profile.time_zone);
+    const clean: ImportRowInput[] = [];
+    for (const r of rows) {
+      const amount = Number(r?.amount_minor);
+      if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 100000000000) return failure("One of the amounts doesn't look right.");
+      if (!isLocalDate(r.spent_on) || r.spent_on > today) return failure("One of the dates is in the future.");
+      const note = typeof r.note === "string" ? r.note.replace(/\d{5,}/g, "").replace(/\s+/g, " ").trim().slice(0, 200) || null : null;
+      clean.push({ amount_minor: amount, category_id: optionalId(r.category_id), spent_on: r.spent_on, note });
+    }
+    const ids = await withUser(user.id, async (tx) => {
+      const mine = new Set((await listCategories(tx, user.id)).map((c) => c.id));
+      return addExpenses(
+        tx,
+        user.id,
+        profile.currency,
+        clean.map((r) => ({ ...r, category_id: r.category_id && mine.has(r.category_id) ? r.category_id : null })),
+      );
+    });
+    revalidatePath("/", "layout");
+    return { ok: true, ids };
+  } catch (err) {
+    console.error("importExpenses failed", (err as Error).message);
+    return failure("Couldn't save the import. Nothing was added. Try again.");
+  }
+}
+
+/** Take a whole import back out (the Undo on the done screen). */
+export async function undoImportAction(ids: string[]): Promise<ActionResult<{ removed: number }>> {
+  try {
+    const { user } = await requireUserForAction();
+    const valid = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && UUID.test(id)).slice(0, MAX_IMPORT_ROWS) : [];
+    const removed = await withUser(user.id, (tx) => deleteExpenses(tx, user.id, valid));
+    revalidatePath("/", "layout");
+    return { ok: true, removed };
+  } catch {
+    return failure("Couldn't undo the import. Try again.");
   }
 }
